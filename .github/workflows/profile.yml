@@ -1,0 +1,640 @@
+on:
+  schedule:
+    - cron: "0 */12 * * *"
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: profile-assets
+  cancel-in-progress: true
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Keep the schedule alive
+        continue-on-error: true
+        run: |
+          last=$(git log -1 --format=%ct)
+          now=$(date +%s)
+          if [ $((now - last)) -gt 3888000 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "chore: keep profile workflow active"
+            git push
+          fi
+
+      - name: Generate the contribution snake
+        uses: Platane/snk/svg-only@v3
+        with:
+          github_user_name: ${{ github.repository_owner }}
+          outputs: |
+            dist/snake.svg?color_snake=#f4ecd8&color_dots=#1d2027,#3b3425,#6a5834,#a08650,#d4b878&color_dot_border=#2c303a
+
+      - name: Generate stats, banners and buttons
+        env:
+          GH_USER: ${{ github.repository_owner }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist
+          cat > make_assets.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """Generates every image used by the profile README as self-hosted SVG files.
+          Nothing here depends on third-party image servers, so the images cannot vanish."""
+          import os, sys, json, re, math, random, html, datetime, urllib.request, urllib.error
+
+          USER = os.environ.get("GH_USER") or "mr-zakir"
+          TOKEN = os.environ.get("GITHUB_TOKEN", "")
+          OUT = os.environ.get("OUT_DIR", "dist")
+          MOCK = os.environ.get("MOCK") == "1"
+          os.makedirs(OUT, exist_ok=True)
+
+          NOW = datetime.datetime.now(datetime.timezone.utc)
+          TODAY = NOW.date()
+          STAMP = NOW.strftime("%Y-%m-%d %H:%M UTC")
+
+          # Luxury palette: black, graphite, champagne gold, ivory
+          BG = "#0a0b0e"
+          PANEL = "#0e1015"
+          GOLD = "#c9a96e"
+          GOLD_HI = "#ecd9a8"
+          GOLD_DK = "#8a7140"
+          IVORY = "#ece6d8"
+          MUTED = "#8c8a82"
+          SERIF = "Georgia,'Times New Roman','Noto Serif',serif"
+          SANS = "'Helvetica Neue','Segoe UI',Arial,sans-serif"
+
+
+          def esc(s):
+              return html.escape(str(s), quote=True)
+
+
+          def num(n):
+              try:
+                  return "{:,}".format(int(n))
+              except Exception:
+                  return "-"
+
+
+          def fx(v):
+              return ("%.1f" % v).rstrip("0").rstrip(".")
+
+
+          def write(name, text):
+              with open(os.path.join(OUT, name), "w", encoding="utf-8") as fh:
+                  fh.write(text)
+              print("wrote", name, len(text), "bytes")
+
+
+          def svg_open(w, h, label):
+              return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" width="%d" height="%d" '
+                      'role="img" aria-label="%s"><title>%s</title>' % (w, h, w, h, esc(label), esc(label)))
+
+
+          SOFT = ('<filter id="soft" x="-30%" y="-60%" width="160%" height="220%"><feGaussianBlur stdDeviation="6"/></filter>')
+          HAIR = ('<linearGradient id="hair" x1="0" x2="1"><stop offset="0" stop-color="#c9a96e" stop-opacity="0"/>'
+                  '<stop offset=".5" stop-color="#c9a96e" stop-opacity=".95"/><stop offset="1" stop-color="#c9a96e" stop-opacity="0"/></linearGradient>')
+
+          # ----------------------------------------------------------------------------- data
+
+          def http(url, data=None, headers=None, auth=True, timeout=30):
+              h = {"User-Agent": "profile-assets", "Accept": "application/vnd.github+json"}
+              if auth and TOKEN:
+                  h["Authorization"] = "Bearer " + TOKEN
+              if headers:
+                  h.update(headers)
+              req = urllib.request.Request(url, data=data, headers=h)
+              with urllib.request.urlopen(req, timeout=timeout) as r:
+                  return r.read().decode("utf-8", "replace")
+
+
+          def contrib_graphql():
+              q = ("query($u:String!){user(login:$u){contributionsCollection{contributionCalendar{totalContributions "
+                   "weeks{contributionDays{date contributionCount}}}}}}")
+              body = json.dumps({"query": q, "variables": {"u": USER}}).encode()
+              raw = http("https://api.github.com/graphql", data=body, headers={"Content-Type": "application/json"})
+              j = json.loads(raw)
+              weeks = j["data"]["user"]["contributionsCollection"]["contributionCalendar"]["weeks"]
+              return sorted((d["date"], int(d["contributionCount"])) for w in weeks for d in w["contributionDays"])
+
+
+          def contrib_html():
+              h = http("https://github.com/users/%s/contributions" % USER, headers={"Accept": "text/html"}, auth=False)
+              tips = {}
+              for m in re.finditer(r'<tool-tip[^>]*?for="([^"]+)"[^>]*>([^<]*)</tool-tip>', h):
+                  mm = re.match(r"\s*(\d[\d,]*)\s+contribution", m.group(2))
+                  tips[m.group(1)] = int(mm.group(1).replace(",", "")) if mm else 0
+              days = {}
+              for m in re.finditer(r"<td\b[^>]*>", h):
+                  tag = m.group(0)
+                  d = re.search(r'data-date="([^"]+)"', tag)
+                  if not d:
+                      continue
+                  i = re.search(r'\bid="([^"]+)"', tag)
+                  l = re.search(r'data-level="(\d)"', tag)
+                  level = int(l.group(1)) if l else 0
+                  cnt = tips.get(i.group(1)) if i else None
+                  if cnt is None:
+                      cnt = [0, 1, 3, 6, 10][level]
+                  days[d.group(1)] = cnt
+              if not days:
+                  raise ValueError("no contribution cells found")
+              return sorted(days.items())
+
+
+          def mock_days():
+              rnd = random.Random(5)
+              out = []
+              for i in range(365, -1, -1):
+                  d = TODAY - datetime.timedelta(days=i)
+                  r = rnd.random()
+                  c = 0 if r < 0.35 else int(rnd.random() * 9) + (3 if i < 20 else 0)
+                  if i < 9:
+                      c = rnd.randint(1, 7)
+                  out.append((d.isoformat(), c))
+              return out
+
+
+          def load_data():
+              D = {"user": None, "repos": [], "stars": None, "langs": {}, "prs": None, "issues": None, "days": None}
+              if MOCK:
+                  D["user"] = {"followers": 12, "public_repos": 6}
+                  D["stars"] = 4
+                  D["langs"] = {"Python": 52000, "JavaScript": 31000, "HTML": 18000, "CSS": 9000, "Shell": 2500}
+                  D["prs"], D["issues"] = 3, 1
+                  D["days"] = mock_days()
+                  return D
+              try:
+                  D["user"] = json.loads(http("https://api.github.com/users/" + USER))
+                  print("user ok")
+              except Exception as e:
+                  print("user failed:", e)
+              try:
+                  repos = json.loads(http("https://api.github.com/users/%s/repos?per_page=100&type=owner" % USER))
+                  D["repos"] = repos
+                  D["stars"] = sum(int(r.get("stargazers_count", 0)) for r in repos)
+                  langs = {}
+                  for r in [r for r in repos if not r.get("fork")][:30]:
+                      try:
+                          ld = json.loads(http(r["languages_url"]))
+                          for k, v in ld.items():
+                              langs[k] = langs.get(k, 0) + int(v)
+                      except Exception as e:
+                          print("lang failed for", r.get("name"), e)
+                  D["langs"] = langs
+                  print("repos ok", len(repos))
+              except Exception as e:
+                  print("repos failed:", e)
+              for key, kind in (("prs", "pr"), ("issues", "issue")):
+                  try:
+                      j = json.loads(http("https://api.github.com/search/issues?q=author:%s+type:%s&per_page=1" % (USER, kind)))
+                      D[key] = int(j.get("total_count", 0))
+                  except Exception as e:
+                      print(key, "failed:", e)
+              for name, fn in (("graphql", contrib_graphql), ("html", contrib_html)):
+                  try:
+                      days = fn()
+                      days = [(d, c) for d, c in days if d <= TODAY.isoformat()]
+                      if days:
+                          D["days"] = days
+                          print("contributions ok via", name, len(days), "days")
+                          break
+                  except Exception as e:
+                      print("contributions via", name, "failed:", e)
+              return D
+
+
+          def streak_info(days):
+              if not days:
+                  return None
+              longest, run, run_start = 0, 0, None
+              best = (None, None)
+              prev = None
+              for d, c in days:
+                  if c > 0:
+                      if run == 0:
+                          run_start = d
+                      run += 1
+                      if run > longest:
+                          longest, best = run, (run_start, d)
+                  else:
+                      run = 0
+              idx = len(days) - 1
+              if days[idx][1] == 0 and days[idx][0] == TODAY.isoformat():
+                  idx -= 1
+              cur, cur_end = 0, None
+              while idx >= 0 and days[idx][1] > 0:
+                  if cur == 0:
+                      cur_end = days[idx][0]
+                  cur += 1
+                  idx -= 1
+              cur_start = days[idx + 1][0] if cur else None
+              return {"total": sum(c for _, c in days), "cur": cur, "cur_range": (cur_start, cur_end),
+                      "longest": longest, "long_range": best}
+
+
+          def short(d):
+              try:
+                  return datetime.date.fromisoformat(d).strftime("%b %d")
+              except Exception:
+                  return "-"
+
+
+          def short_y(d):
+              try:
+                  return datetime.date.fromisoformat(d).strftime("%b %d, %Y")
+              except Exception:
+                  return "-"
+
+
+          # ----------------------------------------------------------------------------- art
+
+          def diamond(cx, cy, r, fill=GOLD, extra=""):
+              return '<path d="M%s %s L%s %s L%s %s L%s %s Z" fill="%s" %s/>' % (fx(cx), fx(cy - r), fx(cx + r), fx(cy), fx(cx), fx(cy + r), fx(cx - r), fx(cy), fill, extra)
+
+
+          def dust(rnd, n, w, y0, y1, cls="du"):
+              out = []
+              for _ in range(n):
+                  out.append('<circle class="%s" cx="%s" cy="%s" r="%s" fill="%s" style="animation-delay:-%ss;animation-duration:%ss"/>'
+                             % (cls, fx(rnd.uniform(30, w - 30)), fx(rnd.uniform(y0, y1)), rnd.choice((0.8, 1.1, 1.5)), GOLD_HI,
+                                fx(rnd.uniform(0, 9)), fx(rnd.uniform(7, 12))))
+              return "".join(out)
+
+
+          DUST_CSS = ".du{animation:du 9s ease-in-out infinite;opacity:0}@keyframes du{0%{transform:translateY(0);opacity:0}20%{opacity:.75}100%{transform:translateY(-70px);opacity:0}}"
+
+
+          def build_header():
+              W, H = 800, 380
+              rnd = random.Random(21)
+              p = [svg_open(W, H, "Zakir Ullah - computing and software student focused on cybersecurity, networking, full stack, backend and frontend"),
+                   "<defs>", SOFT, HAIR,
+                   '<linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0b0c10"/><stop offset="1" stop-color="#08090c"/></linearGradient>',
+                   '<radialGradient id="warm" cx="50%" cy="34%" r="62%"><stop offset="0" stop-color="#c9a96e" stop-opacity=".16"/>'
+                   '<stop offset="1" stop-color="#c9a96e" stop-opacity="0"/></radialGradient>',
+                   '<pattern id="ps" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="1" height="7" fill="#c9a96e" opacity=".05"/></pattern>',
+                   '<linearGradient id="nm" gradientUnits="userSpaceOnUse" x1="-320" y1="0" x2="0" y2="0">'
+                   '<stop offset="0" stop-color="#b3965c"/><stop offset=".5" stop-color="#fff4d6"/><stop offset="1" stop-color="#b3965c"/>'
+                   '<animate attributeName="x1" dur="8s" repeatCount="indefinite" keyTimes="0;.5;1" values="-320;820;820"/>'
+                   '<animate attributeName="x2" dur="8s" repeatCount="indefinite" keyTimes="0;.5;1" values="0;1140;1140"/></linearGradient>',
+                   '<linearGradient id="sw" x1="0" x2="1"><stop offset="0" stop-color="#ecd9a8" stop-opacity="0"/>'
+                   '<stop offset=".5" stop-color="#ecd9a8" stop-opacity=".95"/><stop offset="1" stop-color="#ecd9a8" stop-opacity="0"/></linearGradient>',
+                   "</defs>",
+                   "<style>" + DUST_CSS +
+                   ".sa{animation:sa 7s ease-in-out infinite}@keyframes sa{0%{transform:translateX(-300px);opacity:0}15%{opacity:1}85%{opacity:1}100%{transform:translateX(820px);opacity:0}}"
+                   ".sb{animation:sa 7s ease-in-out infinite;animation-delay:-3.5s}"
+                   ".pu{animation:pu 3.6s ease-in-out infinite}@keyframes pu{0%,100%{opacity:.45}50%{opacity:1}}"
+                   "</style>",
+                   '<rect width="%d" height="%d" fill="url(#bg)"/>' % (W, H),
+                   '<rect width="%d" height="%d" fill="url(#ps)"/>' % (W, H),
+                   '<rect width="%d" height="%d" fill="url(#warm)"/>' % (W, H)]
+              p.append(dust(rnd, 16, W, 150, 340))
+              # frame
+              p.append('<rect x="16" y="16" width="768" height="348" fill="none" stroke="%s" stroke-opacity=".38" stroke-width="1"/>' % GOLD)
+              p.append('<rect x="26" y="26" width="748" height="328" fill="none" stroke="%s" stroke-opacity=".14" stroke-width="1"/>' % GOLD)
+              for d in ("M16 46 V16 H46", "M754 16 H784 V46", "M16 334 V364 H46", "M754 364 H784 V334"):
+                  p.append('<path d="%s" fill="none" stroke="%s" stroke-width="2.4"/>' % (d, GOLD))
+              # light travelling along top and bottom edges
+              p.append('<g clip-path="url(#fr)"><rect class="sa" x="0" y="14.5" width="240" height="3" fill="url(#sw)"/>'
+                       '<rect class="sb" x="0" y="362.5" width="240" height="3" fill="url(#sw)"/></g>')
+              p.insert(p.index("</defs>"), '<clipPath id="fr"><rect x="16" y="0" width="768" height="380"/></clipPath>')
+              # ornament
+              p.append('<rect x="300" y="72" width="80" height="1" fill="url(#hair)"/><rect x="420" y="72" width="80" height="1" fill="url(#hair)"/>')
+              p.append(diamond(400, 72, 5, GOLD, 'class="pu"'))
+              # name
+              nm = ('x="400" y="170" text-anchor="middle" font-family="%s" font-size="78" font-weight="400" '
+                    'textLength="600" lengthAdjust="spacing"' % SERIF)
+              p.append('<text %s fill="%s" opacity=".22" filter="url(#soft)">ZAKIR ULLAH</text>' % (nm, GOLD))
+              p.append('<text %s fill="url(#nm)">ZAKIR ULLAH</text>' % nm)
+              # rule + role
+              p.append('<rect x="220" y="198" width="360" height="1" fill="url(#hair)"/>')
+              p.append('<text x="400" y="238" text-anchor="middle" font-family="%s" font-size="21" letter-spacing="6" fill="%s" '
+                       'textLength="500">COMPUTING &amp; SOFTWARE STUDENT</text>' % (SANS, IVORY))
+              p.append('<text x="400" y="288" text-anchor="middle" font-family="%s" font-size="15" letter-spacing="6" fill="%s" '
+                       'textLength="250">CURRENTLY FOCUSED ON</text>' % (SANS, GOLD_DK))
+              phrases = ["Cybersecurity", "Computer Networking", "Full Stack Development", "Backend Development", "Frontend Development"]
+              n = len(phrases)
+              for k, ph in enumerate(phrases):
+                  a, b = k / float(n), (k + 1) / float(n)
+                  kt = "0;%.3f;%.3f;%.3f;%.3f;1" % (a, a + 0.035, b - 0.035, b)
+                  p.append('<text x="400" y="326" text-anchor="middle" font-family="%s" font-size="30" font-style="italic" fill="%s" opacity="0">%s'
+                           '<animate attributeName="opacity" dur="%ds" repeatCount="indefinite" keyTimes="%s" values="0;0;1;1;0;0"/></text>'
+                           % (SERIF, GOLD_HI, esc(ph), n * 3, kt))
+              p.append("</svg>")
+              return "".join(p)
+
+
+          def build_divider():
+              W, H = 800, 32
+              return "".join([
+                  svg_open(W, H, "divider"), "<defs>", HAIR,
+                  '<linearGradient id="sw" x1="0" x2="1"><stop offset="0" stop-color="#ecd9a8" stop-opacity="0"/><stop offset=".5" stop-color="#ecd9a8"/><stop offset="1" stop-color="#ecd9a8" stop-opacity="0"/></linearGradient>',
+                  '<clipPath id="c"><rect x="60" y="0" width="680" height="32"/></clipPath></defs>',
+                  "<style>.sa{animation:sa 6s ease-in-out infinite}@keyframes sa{0%{transform:translateX(-200px);opacity:0}20%{opacity:1}80%{opacity:1}100%{transform:translateX(760px);opacity:0}}"
+                  ".pu{animation:pu 3.6s ease-in-out infinite}@keyframes pu{0%,100%{opacity:.5}50%{opacity:1}}</style>",
+                  '<rect x="60" y="15.5" width="680" height="1" fill="url(#hair)"/>',
+                  '<g clip-path="url(#c)"><rect class="sa" x="0" y="14" width="200" height="4" fill="url(#sw)" opacity=".8"/></g>',
+                  diamond(400, 16, 5, GOLD, 'class="pu"'),
+                  '<rect x="380" y="15.5" width="14" height="1" fill="#0a0b0e"/><rect x="406" y="15.5" width="14" height="1" fill="#0a0b0e"/>',
+                  "</svg>"])
+
+
+          def build_title(text, light=False):
+              col = "#7a5c1e" if light else GOLD
+              W, H = 800, 70
+              n = len(text)
+              tw = n * 22
+              xl, xr = 400 - tw / 2.0 - 26, 400 + tw / 2.0 + 26
+              return "".join([
+                  svg_open(W, H, text.title()),
+                  '<defs><linearGradient id="l" x1="0" x2="1"><stop offset="0" stop-color="%s" stop-opacity="0"/><stop offset="1" stop-color="%s"/></linearGradient>' % (col, col),
+                  '<linearGradient id="r" x1="0" x2="1"><stop offset="0" stop-color="%s"/><stop offset="1" stop-color="%s" stop-opacity="0"/></linearGradient></defs>' % (col, col),
+                  "<style>.up{animation:up 1s both}@keyframes up{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}</style>",
+                  '<g class="up">',
+                  '<rect x="70" y="34.5" width="%s" height="1" fill="url(#l)"/>' % fx(xl - 70),
+                  '<rect x="%s" y="34.5" width="%s" height="1" fill="url(#r)"/>' % (fx(xr), fx(730 - xr)),
+                  diamond(xl, 35, 3.5, col), diamond(xr, 35, 3.5, col),
+                  '<text x="400" y="44" text-anchor="middle" font-family="%s" font-size="25" letter-spacing="8" fill="%s" textLength="%d">%s</text>' % (SANS, col, tw, esc(text)),
+                  "</g></svg>"])
+
+
+          def build_status(D):
+              W, H = 800, 100
+              fol = num(D["user"]["followers"]) if D["user"] else "-"
+              items = [("STATUS", "Learning", True), ("LEVEL", "Beginner", False), ("FOLLOWERS", fol, False),
+                       ("UPDATED", NOW.strftime("%b %d"), False)]
+              p = [svg_open(W, H, "Status: learning. Level: beginner. Followers: " + fol), "<defs>", HAIR, "</defs>",
+                   "<style>.pu{animation:pu 2.2s ease-in-out infinite}@keyframes pu{0%,100%{opacity:.3}50%{opacity:1}}"
+                   ".up{animation:up .9s both}@keyframes up{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}</style>",
+                   '<rect x="40" y="10" width="720" height="1" fill="url(#hair)"/>', '<rect x="40" y="90" width="720" height="1" fill="url(#hair)"/>']
+              for i, (lab, val, dot) in enumerate(items):
+                  cx = 100 + i * 200
+                  p.append('<g class="up" style="animation-delay:%ss">' % fx(0.15 * i))
+                  p.append('<text x="%d" y="40" text-anchor="middle" font-family="%s" font-size="15" letter-spacing="5" fill="%s">%s</text>' % (cx, SANS, GOLD_DK, lab))
+                  off = 12 if dot else 0
+                  p.append('<text x="%d" y="74" text-anchor="middle" font-family="%s" font-size="29" fill="%s">%s</text>' % (cx + off, SERIF, IVORY, esc(val)))
+                  if dot:
+                      p.append('<circle class="pu" cx="%d" cy="65" r="4.5" fill="%s"/>' % (cx - 62, GOLD))
+                  p.append("</g>")
+                  if i:
+                      p.append('<rect x="%d" y="28" width="1" height="54" fill="%s" opacity=".28"/>' % (i * 200, GOLD))
+              p.append("</svg>")
+              return "".join(p)
+
+
+          def build_tracks():
+              rows = [("I", "CYBERSECURITY", "Security fundamentals and defense"),
+                      ("II", "NETWORKING", "How the internet really works"),
+                      ("III", "FULL STACK", "Frontend and backend, together"),
+                      ("IV", "BACKEND", "Python, Node.js, databases, APIs"),
+                      ("V", "FRONTEND", "HTML, CSS, JavaScript, React")]
+              RH = 92
+              W, H = 800, 20 + len(rows) * RH
+              p = [svg_open(W, H, "Focus areas: cybersecurity, networking, full stack, backend, frontend"), "<defs>", HAIR,
+                   '<linearGradient id="shim" x1="0" x2="1"><stop offset="0" stop-color="#ecd9a8" stop-opacity="0"/>'
+                   '<stop offset=".5" stop-color="#ecd9a8" stop-opacity=".06"/><stop offset="1" stop-color="#ecd9a8" stop-opacity="0"/></linearGradient>']
+              for i in range(len(rows)):
+                  p.append('<clipPath id="r%d"><rect x="30" y="%d" width="740" height="%d"/></clipPath>' % (i, 10 + i * RH, RH))
+              p.append("</defs>")
+              p.append("<style>.up{animation:up .9s both}@keyframes up{from{opacity:0;transform:translateX(-18px)}to{opacity:1;transform:none}}"
+                       ".sh{animation:sh 8s ease-in-out infinite}@keyframes sh{0%{transform:translateX(-260px)}45%,100%{transform:translateX(900px)}}"
+                       ".pu{animation:pu 3.6s ease-in-out infinite}@keyframes pu{0%,100%{opacity:.35}50%{opacity:1}}</style>")
+              p.append('<rect x="30" y="10" width="740" height="1" fill="url(#hair)"/>')
+              for i, (rn, title, desc) in enumerate(rows):
+                  y = 10 + i * RH
+                  p.append('<g class="up" style="animation-delay:%ss">' % fx(0.16 * i))
+                  p.append('<g clip-path="url(#r%d)"><rect class="sh" x="0" y="%d" width="180" height="%d" fill="url(#shim)" style="animation-delay:%ss"/></g>' % (i, y, RH, fx(i * 0.9)))
+                  p.append('<rect class="pu" x="30" y="%d" width="2" height="%d" fill="%s" style="animation-delay:-%ss"/>' % (y + 22, RH - 44, GOLD, fx(i * 0.7)))
+                  p.append('<text x="86" y="%d" text-anchor="middle" font-family="%s" font-size="34" font-style="italic" fill="%s">%s</text>' % (y + 57, SERIF, GOLD, rn))
+                  p.append('<text x="140" y="%d" font-family="%s" font-size="27" letter-spacing="5" fill="%s">%s</text>' % (y + 43, SANS, IVORY, title))
+                  p.append('<text x="140" y="%d" font-family="%s" font-size="20" fill="%s">%s</text>' % (y + 71, SANS, MUTED, esc(desc)))
+                  p.append('<text x="768" y="%d" text-anchor="end" font-family="%s" font-size="14" letter-spacing="4" fill="%s">IN PROGRESS</text>' % (y + 54, SANS, GOLD_DK))
+                  p.append('<rect x="30" y="%d" width="740" height="1" fill="url(#hair)" opacity=".85"/>' % (y + RH))
+                  p.append("</g>")
+              p.append("</svg>")
+              return "".join(p)
+
+
+          def build_tools():
+              tools = ["LINUX", "BASH", "PYTHON", "JAVASCRIPT", "NODE.JS", "REACT", "HTML & CSS", "SQL", "GIT & GITHUB"]
+              cols, cw, ch, gx, gy = 3, 240, 66, 20, 18
+              rows = int(math.ceil(len(tools) / float(cols)))
+              W, H = 800, 20 + rows * (ch + gy)
+              x0 = (W - (cols * cw + (cols - 1) * gx)) / 2.0
+              p = [svg_open(W, H, "Toolkit: " + ", ".join(tools)), "<defs></defs>",
+                   "<style>.pu{animation:pu 4s ease-in-out infinite}@keyframes pu{0%,100%{opacity:.35}50%{opacity:.95}}"
+                   ".up{animation:up .8s both}@keyframes up{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:none}}</style>"]
+              for i, name in enumerate(tools):
+                  r, c = divmod(i, cols)
+                  x, y = x0 + c * (cw + gx), 12 + r * (ch + gy)
+                  p.append('<g class="up" style="animation-delay:%ss">' % fx(i * 0.09))
+                  p.append('<rect x="%s" y="%s" width="%d" height="%d" fill="%s"/>' % (fx(x), fx(y), cw, ch, PANEL))
+                  p.append('<rect class="pu" x="%s" y="%s" width="%d" height="%d" fill="none" stroke="%s" stroke-width="1.4" style="animation-delay:-%ss"/>' % (fx(x), fx(y), cw, ch, GOLD, fx(i * 0.5)))
+                  for dx, dy, sx, sy in ((0, 0, 1, 1), (cw, 0, -1, 1), (0, ch, 1, -1), (cw, ch, -1, -1)):
+                      p.append('<path d="M%s %s h%d M%s %s v%d" stroke="%s" stroke-width="2" fill="none"/>' % (fx(x + dx), fx(y + dy), 12 * sx, fx(x + dx), fx(y + dy), 12 * sy, GOLD))
+                  p.append('<text x="%s" y="%s" text-anchor="middle" font-family="%s" font-size="21" letter-spacing="3" fill="%s">%s</text>' % (fx(x + cw / 2.0), fx(y + 41), SANS, IVORY, esc(name)))
+                  p.append("</g>")
+              p.append("</svg>")
+              return "".join(p)
+
+
+          def panel(w, h, title, sub=None):
+              out = ['<rect x="10" y="10" width="%d" height="%d" fill="%s"/>' % (w - 20, h - 20, PANEL),
+                     '<rect x="10" y="10" width="%d" height="%d" fill="none" stroke="%s" stroke-opacity=".38" stroke-width="1"/>' % (w - 20, h - 20, GOLD)]
+              for dx, dy, sx, sy in ((10, 10, 1, 1), (w - 10, 10, -1, 1), (10, h - 10, 1, -1), (w - 10, h - 10, -1, -1)):
+                  out.append('<path d="M%d %d h%d M%d %d v%d" stroke="%s" stroke-width="2.2" fill="none"/>' % (dx, dy, 16 * sx, dx, dy, 16 * sy, GOLD))
+              out.append('<text x="40" y="58" font-family="%s" font-size="18" letter-spacing="6" fill="%s">%s</text>' % (SANS, GOLD, esc(title)))
+              if sub:
+                  out.append('<text x="%d" y="58" text-anchor="end" font-family="%s" font-size="14" letter-spacing="4" fill="%s">%s</text>' % (w - 40, SANS, GOLD_DK, esc(sub)))
+              out.append('<rect x="40" y="72" width="%d" height="1" fill="url(#hair)"/>' % (w - 80))
+              out.append('<g clip-path="url(#pc)"><rect class="ps" x="0" y="70" width="180" height="4" fill="url(#psw)"/></g>')
+              return "".join(out)
+
+
+          def panel_defs(w):
+              return (HAIR + '<linearGradient id="psw" x1="0" x2="1"><stop offset="0" stop-color="#ecd9a8" stop-opacity="0"/><stop offset=".5" stop-color="#ecd9a8"/><stop offset="1" stop-color="#ecd9a8" stop-opacity="0"/></linearGradient>'
+                      '<clipPath id="pc"><rect x="40" y="60" width="%d" height="20"/></clipPath>' % (w - 80))
+
+
+          PANEL_CSS = ("<style>.ps{animation:ps 7s ease-in-out infinite}@keyframes ps{0%{transform:translateX(-200px);opacity:0}15%{opacity:1}85%{opacity:1}100%{transform:translateX(820px);opacity:0}}"
+                       ".up{animation:up .9s both}@keyframes up{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}"
+                       ".pu{animation:pu 3s ease-in-out infinite}@keyframes pu{0%,100%{opacity:.4}50%{opacity:1}}</style>")
+
+
+          def build_overview(D):
+              W, H = 800, 400
+              u, S = D["user"], streak_info(D["days"])
+              cells = [("REPOSITORIES", num(u["public_repos"]) if u else "-"),
+                       ("FOLLOWERS", num(u["followers"]) if u else "-"),
+                       ("STARS EARNED", num(D["stars"]) if D["stars"] is not None else "-"),
+                       ("CONTRIBUTIONS", num(S["total"]) if S else "-"),
+                       ("CURRENT STREAK", ("%d days" % S["cur"]) if S else "-"),
+                       ("LONGEST STREAK", ("%d days" % S["longest"]) if S else "-")]
+              p = [svg_open(W, H, "GitHub overview for " + USER), "<defs>", panel_defs(W), "</defs>", PANEL_CSS, panel(W, H, "AT A GLANCE", "LAST 12 MONTHS")]
+              for i, (lab, val) in enumerate(cells):
+                  r, c = divmod(i, 3)
+                  cx, cy = 140 + c * 260, 170 + r * 108
+                  p.append('<g class="up" style="animation-delay:%ss">' % fx(0.1 + i * 0.12))
+                  p.append('<text x="%d" y="%d" text-anchor="middle" font-family="%s" font-size="%d" fill="%s">%s</text>' % (cx, cy, SERIF, 50 if len(val) < 8 else 38, IVORY, esc(val)))
+                  p.append('<text x="%d" y="%d" text-anchor="middle" font-family="%s" font-size="14" letter-spacing="4" fill="%s">%s</text>' % (cx, cy + 32, SANS, GOLD_DK, lab))
+                  p.append("</g>")
+              for x in (270, 530):
+                  p.append('<rect x="%d" y="112" width="1" height="214" fill="%s" opacity=".22"/>' % (x, GOLD))
+              p.append('<rect x="60" y="226" width="680" height="1" fill="%s" opacity=".22"/>' % GOLD)
+              p.append('<text x="400" y="%d" text-anchor="middle" font-family="%s" font-size="14" letter-spacing="3" fill="%s">UPDATED %s  |  REFRESHED EVERY 12 HOURS</text>' % (H - 34, SANS, MUTED, esc(STAMP.upper())))
+              p.append("</svg>")
+              return "".join(p)
+
+
+          def build_langs(D):
+              langs = sorted(D["langs"].items(), key=lambda kv: -kv[1])[:5]
+              total = float(sum(v for _, v in langs)) or 1.0
+              RH = 54
+              W, H = 800, 112 + max(len(langs), 1) * RH + 22
+              p = [svg_open(W, H, "Top languages on GitHub"), "<defs>", panel_defs(W),
+                   '<linearGradient id="bar" x1="0" x2="1"><stop offset="0" stop-color="#8a7140"/><stop offset="1" stop-color="#ecd9a8"/></linearGradient></defs>', PANEL_CSS,
+                   "<style>.gr{transform-box:fill-box;transform-origin:0 50%;animation:gr 1.6s cubic-bezier(.2,.8,.2,1) both}@keyframes gr{from{transform:scaleX(0)}to{transform:scaleX(1)}}</style>",
+                   panel(W, H, "TOP LANGUAGES", "BY CODE SIZE")]
+              if not langs:
+                  p.append('<text x="400" y="%d" text-anchor="middle" font-family="%s" font-size="21" font-style="italic" fill="%s">No public code yet. The first project is on its way.</text>' % (112 + RH // 2 + 4, SERIF, MUTED))
+              for i, (name, val) in enumerate(langs):
+                  y = 106 + i * RH
+                  pct = val / total * 100.0
+                  bw = 430.0
+                  p.append('<text x="40" y="%d" font-family="%s" font-size="22" fill="%s">%s</text>' % (y + 28, SERIF, IVORY, esc(name)))
+                  p.append('<rect x="214" y="%d" width="%d" height="6" fill="#1a1d24"/>' % (y + 20, bw))
+                  p.append('<rect class="gr" x="214" y="%d" width="%s" height="6" fill="url(#bar)" style="animation-delay:%ss"/>' % (y + 20, fx(max(bw * pct / 100.0, 6)), fx(0.15 * i)))
+                  p.append('<text x="760" y="%d" text-anchor="end" font-family="%s" font-size="22" fill="%s">%s%%</text>' % (y + 28, SERIF, GOLD, fx(pct)))
+              p.append("</svg>")
+              return "".join(p)
+
+
+          def build_activity(D):
+              W, H = 800, 366
+              days = (D["days"] or [])[-60:]
+              p = [svg_open(W, H, "Contribution activity over the last 60 days"), "<defs>", panel_defs(W),
+                   '<linearGradient id="ar" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#c9a96e" stop-opacity=".30"/><stop offset="1" stop-color="#c9a96e" stop-opacity="0"/></linearGradient></defs>',
+                   PANEL_CSS, panel(W, H, "CONTRIBUTION ACTIVITY", "LAST 60 DAYS")]
+              X0, X1, Y0, Y1 = 78, 756, 114, 266
+              vals = [c for _, c in days]
+              mx = max(max(vals) if vals else 0, 4)
+              for g in range(5):
+                  y = Y1 - (Y1 - Y0) * g / 4.0
+                  p.append('<line x1="%d" y1="%s" x2="%d" y2="%s" stroke="%s" stroke-opacity=".16" stroke-width="1" stroke-dasharray="3 7"/>' % (X0, fx(y), X1, fx(y), GOLD))
+              p.append('<text x="%d" y="%d" text-anchor="end" font-family="%s" font-size="15" fill="%s">0</text>' % (X0 - 12, Y1 + 5, SERIF, MUTED))
+              p.append('<text x="%d" y="%d" text-anchor="end" font-family="%s" font-size="15" fill="%s">%d</text>' % (X0 - 12, Y0 + 5, SERIF, MUTED, mx))
+              if not days:
+                  p.append('<text x="400" y="190" text-anchor="middle" font-family="%s" font-size="21" font-style="italic" fill="%s">Activity data is unavailable right now.</text>' % (SERIF, MUTED))
+              else:
+                  n = len(days)
+                  pts = []
+                  for i, (d, c) in enumerate(days):
+                      pts.append((X0 + (X1 - X0) * (i / float(max(n - 1, 1))), Y1 - (Y1 - Y0) * (c / float(mx)), c))
+                  line = "M" + " L".join("%s %s" % (fx(x), fx(y)) for x, y, _ in pts)
+                  area = line + " L%s %d L%s %d Z" % (fx(pts[-1][0]), Y1, fx(pts[0][0]), Y1)
+                  L = sum(math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(len(pts) - 1)) + 4
+                  p.append('<style>@keyframes dr{from{stroke-dashoffset:%s}to{stroke-dashoffset:0}}.dr{stroke-dasharray:%s;animation:dr 2.6s ease-out both}'
+                           '@keyframes fi{from{opacity:0}to{opacity:1}}.fi{animation:fi 1.6s ease-out .9s both}'
+                           '@keyframes bp{0%%,100%%{r:5}50%%{r:8}}.bp{animation:bp 2.2s ease-in-out infinite}</style>' % (fx(L), fx(L)))
+                  p.append('<path class="fi" d="%s" fill="url(#ar)"/>' % area)
+                  p.append('<path class="dr" d="%s" fill="none" stroke="%s" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>' % (line, GOLD))
+                  for x, y, c in pts:
+                      if c > 0:
+                          p.append('<circle class="fi" cx="%s" cy="%s" r="2.6" fill="%s"/>' % (fx(x), fx(y), GOLD_HI))
+                  lx, ly, _ = pts[-1]
+                  p.append('<circle class="bp" cx="%s" cy="%s" r="5" fill="none" stroke="%s" stroke-width="2"/>' % (fx(lx), fx(ly), GOLD_HI))
+                  mid = days[n // 2][0]
+                  for xx, dd, anc in ((X0, days[0][0], "start"), (400, mid, "middle"), (X1, days[-1][0], "end")):
+                      p.append('<text x="%d" y="%d" text-anchor="%s" font-family="%s" font-size="15" fill="%s">%s</text>' % (xx, Y1 + 32, anc, SERIF, MUTED, short(dd)))
+                  p.append('<text x="400" y="%d" text-anchor="middle" font-family="%s" font-size="17" font-style="italic" fill="%s">%s contributions in the last 60 days</text>' % (H - 38, SERIF, IVORY, num(sum(vals))))
+              p.append("</svg>")
+              return "".join(p)
+
+
+          def build_button(label, width=200):
+              M = 8
+              W, H = width + 2 * M, 56 + 2 * M
+              return "".join([svg_open(W, H, label), "<defs>",
+                              '<linearGradient id="sh" x1="0" x2="1"><stop offset="0" stop-color="#ecd9a8" stop-opacity="0"/><stop offset=".5" stop-color="#ecd9a8" stop-opacity=".10"/><stop offset="1" stop-color="#ecd9a8" stop-opacity="0"/></linearGradient>',
+                              '<clipPath id="c"><rect x="%d" y="%d" width="%d" height="56"/></clipPath></defs>' % (M, M, width),
+                              "<style>.sh{animation:sh 5s ease-in-out infinite}@keyframes sh{0%%{transform:translateX(-100px)}55%%,100%%{transform:translateX(%dpx)}}"
+                              ".pu{animation:pu 3.4s ease-in-out infinite}@keyframes pu{0%%,100%%{opacity:.5}50%%{opacity:1}}</style>" % (W + 40),
+                              '<rect x="%d" y="%d" width="%d" height="56" fill="%s"/>' % (M, M, width, PANEL),
+                              '<rect class="pu" x="%d" y="%d" width="%d" height="56" fill="none" stroke="%s" stroke-width="1.5"/>' % (M, M, width, GOLD),
+                              '<g clip-path="url(#c)"><rect class="sh" x="0" y="0" width="80" height="%d" fill="url(#sh)"/></g>' % H,
+                              '<text x="%s" y="%d" text-anchor="middle" font-family="%s" font-size="19" letter-spacing="5" fill="%s">%s</text>' % (fx(W / 2.0 + 2), M + 35, SANS, IVORY, esc(label)),
+                              "</svg>"])
+
+
+          def build_footer():
+              W, H = 800, 190
+              rnd = random.Random(8)
+              return "".join([svg_open(W, H, "Every expert was once a beginner. Thank you for visiting."), "<defs>", HAIR,
+                              '<linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0b0c10"/><stop offset="1" stop-color="#08090c"/></linearGradient>',
+                              '<radialGradient id="warm" cx="50%" cy="40%" r="60%"><stop offset="0" stop-color="#c9a96e" stop-opacity=".14"/><stop offset="1" stop-color="#c9a96e" stop-opacity="0"/></radialGradient>',
+                              '<linearGradient id="sw" x1="0" x2="1"><stop offset="0" stop-color="#ecd9a8" stop-opacity="0"/><stop offset=".5" stop-color="#ecd9a8"/><stop offset="1" stop-color="#ecd9a8" stop-opacity="0"/></linearGradient></defs>',
+                              "<style>" + DUST_CSS + ".sa{animation:sa 7s ease-in-out infinite}@keyframes sa{0%{transform:translateX(-300px);opacity:0}15%{opacity:1}85%{opacity:1}100%{transform:translateX(820px);opacity:0}}"
+                              ".pu{animation:pu 3.6s ease-in-out infinite}@keyframes pu{0%,100%{opacity:.45}50%{opacity:1}}</style>",
+                              '<rect width="%d" height="%d" fill="url(#bg)"/><rect width="%d" height="%d" fill="url(#warm)"/>' % (W, H, W, H),
+                              dust(rnd, 12, W, 80, 170),
+                              '<rect x="16" y="0" width="768" height="1" fill="%s" opacity=".35"/>' % GOLD,
+                              '<g clip-path="url(#fc)"><rect class="sa" x="0" y="-1" width="240" height="3" fill="url(#sw)"/></g>',
+                              '<clipPath id="fc"><rect x="16" y="0" width="768" height="6"/></clipPath>',
+                              diamond(400, 46, 5, GOLD, 'class="pu"'),
+                              '<text x="400" y="104" text-anchor="middle" font-family="%s" font-size="31" font-style="italic" fill="%s" textLength="560">Every expert was once a beginner.</text>' % (SERIF, IVORY),
+                              '<rect x="300" y="126" width="200" height="1" fill="url(#hair)"/>',
+                              '<text x="400" y="158" text-anchor="middle" font-family="%s" font-size="15" letter-spacing="7" fill="%s" textLength="330">THANK YOU FOR VISITING</text>' % (SANS, GOLD_DK),
+                              "</svg>"])
+
+
+          TITLES = [("about", "ABOUT"), ("focus", "FOCUS AREAS"), ("toolkit", "TOOLKIT"), ("overview", "GITHUB OVERVIEW"),
+                    ("goals", "GOALS"), ("connect", "CONNECT")]
+
+
+          def main():
+              D = load_data()
+              if not MOCK and D["user"] is None:
+                  print("GitHub API unreachable: keeping the previously published images.")
+                  sys.exit(1)
+              jobs = [("header.svg", lambda: build_header()), ("divider.svg", lambda: build_divider()),
+                      ("status.svg", lambda: build_status(D)), ("tracks.svg", lambda: build_tracks()),
+                      ("tools.svg", lambda: build_tools()), ("overview.svg", lambda: build_overview(D)),
+                      ("languages.svg", lambda: build_langs(D)), ("activity.svg", lambda: build_activity(D)),
+                      ("btn-github.svg", lambda: build_button("GITHUB")), ("btn-linkedin.svg", lambda: build_button("LINKEDIN")),
+                      ("btn-x.svg", lambda: build_button("X")), ("btn-discord.svg", lambda: build_button("DISCORD")),
+                      ("footer.svg", lambda: build_footer())]
+              for slug, text in TITLES:
+                  jobs.append(("title-%s.svg" % slug, lambda t=text: build_title(t, False)))
+                  jobs.append(("title-%s-light.svg" % slug, lambda t=text: build_title(t, True)))
+              failed = 0
+              for name, fn in jobs:
+                  try:
+                      write(name, fn())
+                  except Exception as e:
+                      failed += 1
+                      print("FAILED", name, repr(e))
+              print("done, failed:", failed)
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          python3 make_assets.py
+
+      - name: Publish everything to the output branch
+        uses: crazy-max/ghaction-github-pages@v3.1.0
+        with:
+          target_branch: output
+          build_dir: dist
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
